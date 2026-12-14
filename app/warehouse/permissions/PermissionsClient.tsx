@@ -1,0 +1,251 @@
+"use client";
+import { useMemo, useState } from "react";
+import { useToast } from "@/components/ui/Toast";
+import { Page, PageHeader, PageBody } from "@/components/ui/Page";
+import { useConfirm } from "@/components/ui/ConfirmDialog";
+import { WH_PERMISSION_LABELS } from "@/lib/warehouse/permissions";
+import { roleLabel } from "@/lib/roles";
+import { cn } from "@/lib/utils";
+import { ShieldCheck, ChevronDown, Search, Copy } from "lucide-react";
+
+export type PermUser = { id: string; email: string; name: string | null; department: string | null; role: string };
+
+// مجموعات الصلاحيات (بتتفتح وتتقفل)
+const GROUPS: { title: string; keys: string[] }[] = [
+  { title: "المخزون", keys: ["view_inventory", "manage_master"] },
+  { title: "الاستلام والصرف", keys: ["receive", "request_create", "request_review", "issue"] },
+  { title: "التحويل والمرتجعات", keys: ["transfer", "return_create", "return_verify"] },
+  { title: "الأسعار والإدارة", keys: ["view_prices", "manage_permissions"] },
+];
+
+// لون مميز لكل دور (شريط رفيع فوق العمود)
+const PALETTE = ["#10b981", "#3b82f6", "#f59e0b", "#8b5cf6", "#06b6d4", "#f43f5e", "#84cc16", "#a855f7", "#64748b"];
+
+type Change = { role: string; perm: string; granted: boolean };
+
+export default function PermissionsClient({ roles, initialGranted, currentRole, users }: {
+  roles: string[]; initialGranted: string[]; currentRole: string; users: PermUser[];
+}) {
+  const toast = useToast();
+  const confirm = useConfirm();
+  const [granted, setGranted] = useState<Set<string>>(new Set(initialGranted));
+  const [busy, setBusy] = useState(false);
+  const [query, setQuery] = useState("");
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [copyFrom, setCopyFrom] = useState(roles[0] ?? "");
+  const [copyTo, setCopyTo] = useState(roles[1] ?? "");
+
+  const usersByRole = useMemo(() => {
+    const map = new Map<string, PermUser[]>();
+    for (const u of users) map.set(u.role, [...(map.get(u.role) ?? []), u]);
+    return map;
+  }, [users]);
+
+  const has = (role: string, perm: string) => granted.has(`${role}:${perm}`);
+  const countOf = (role: string) => Array.from(granted).filter(k => k.startsWith(`${role}:`)).length;
+  const colorOf = (role: string) => PALETTE[roles.indexOf(role) % PALETTE.length];
+  const isLocked = (role: string, perm: string) => perm === "manage_permissions" && role === currentRole;
+
+  const allPerms = GROUPS.flatMap(g => g.keys);
+
+  // تطبيق مجموعة تغييرات على التوالي، مع تأكيد واحد قبلها
+  const applyChanges = async (changes: Change[], title: string) => {
+    const safe = changes.filter(c => !(isLocked(c.role, c.perm) && !c.granted));
+    if (safe.length === 0) { toast.success("لا توجد تغييرات لتطبيقها"); return; }
+    const ok = await confirm({
+      title,
+      message: `سيُعدَّل ${safe.length} صلاحية. يسري التغيير فوراً على جميع المستخدمين في هذه الأدوار.`,
+      confirmText: "تأكيد",
+      tone: safe.some(c => !c.granted) ? "danger" : undefined,
+    });
+    if (!ok) return;
+
+    setBusy(true);
+    let done = 0;
+    for (const c of safe) {
+      const res = await fetch("/api/warehouse/permissions", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ role: c.role, permission: c.perm, granted: c.granted }),
+      });
+      const json = await res.json();
+      if (!res.ok) { toast.error(json.error ?? "تعذّر الحفظ"); break; }
+      done++;
+      setGranted(prev => {
+        const n = new Set(prev);
+        const key = `${c.role}:${c.perm}`;
+        c.granted ? n.add(key) : n.delete(key);
+        return n;
+      });
+    }
+    setBusy(false);
+    if (done > 0) toast.success(`تم حفظ ${done} تغيير`);
+  };
+
+  const toggle = (role: string, perm: string) =>
+    applyChanges([{ role, perm, granted: !has(role, perm) }], has(role, perm) ? "سحب الصلاحية؟" : "منح الصلاحية؟");
+
+  const setAllFor = (role: string, on: boolean) =>
+    applyChanges(
+      allPerms.filter(p => has(role, p) !== on).map(p => ({ role, perm: p, granted: on })),
+      on ? `تفعيل كل صلاحيات ${roleLabel(role)}؟` : `تعطيل كل صلاحيات ${roleLabel(role)}؟`,
+    );
+
+  const copyPermissions = () => {
+    if (!copyFrom || !copyTo || copyFrom === copyTo) { toast.error("اختر دورين مختلفين"); return; }
+    const changes = allPerms
+      .filter(p => has(copyFrom, p) !== has(copyTo, p))
+      .map(p => ({ role: copyTo, perm: p, granted: has(copyFrom, p) }));
+    applyChanges(changes, `نسخ صلاحيات ${roleLabel(copyFrom)} إلى ${roleLabel(copyTo)}؟`);
+  };
+
+  const q = query.trim().toLowerCase();
+  const visibleGroups = GROUPS
+    .map(g => ({
+      ...g,
+      keys: g.keys.filter(k => {
+        const info = WH_PERMISSION_LABELS[k];
+        return !q || !info || info.label.toLowerCase().includes(q) || info.description.toLowerCase().includes(q) || k.includes(q);
+      }),
+    }))
+    .filter(g => g.keys.length > 0);
+
+  return (
+    <Page width="6xl">
+      <PageHeader
+        title="صلاحيات المخزن"
+        icon={ShieldCheck}
+        subtitle="حدِّد ما يمكن لكل دور تنفيذه في المخزن. يسري أي تغيير فوراً."
+      />
+      <PageBody>
+        {/* شريط الأدوات: بحث + نسخ صلاحيات بين الأدوار */}
+        <div className="mb-2 flex flex-wrap items-center gap-2">
+          <div className="relative w-full max-w-[14rem]">
+            <Search aria-hidden className="pointer-events-none absolute right-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted" />
+            <input value={query} onChange={e => setQuery(e.target.value)} placeholder="ابحث عن صلاحية"
+              aria-label="ابحث عن صلاحية" className="eg-input h-8 pr-8 text-xs" />
+          </div>
+          <div className="ms-auto flex flex-wrap items-center gap-1.5 text-xs">
+            <Copy aria-hidden className="size-3.5 text-subtext" />
+            <span className="text-subtext">نسخ من</span>
+            <select value={copyFrom} onChange={e => setCopyFrom(e.target.value)} aria-label="الدور المصدر" className="eg-select h-8 w-auto py-0 text-xs">
+              {roles.map(r => <option key={r} value={r}>{roleLabel(r)}</option>)}
+            </select>
+            <span className="text-subtext">إلى</span>
+            <select value={copyTo} onChange={e => setCopyTo(e.target.value)} aria-label="الدور الهدف" className="eg-select h-8 w-auto py-0 text-xs">
+              {roles.map(r => <option key={r} value={r}>{roleLabel(r)}</option>)}
+            </select>
+            <button type="button" onClick={copyPermissions} disabled={busy} className="eg-btn-ghost eg-btn-sm h-8 text-xs">نسخ الصلاحيات</button>
+          </div>
+        </div>
+
+        <div className="eg-card !p-0 overflow-hidden">
+          <table className="w-full table-fixed border-separate border-spacing-0 text-xs">
+            <colgroup>
+              <col className="w-[30%]" />
+              {roles.map(r => <col key={r} />)}
+            </colgroup>
+            <thead>
+              <tr>
+                <th className="border-b border-border bg-card px-3 py-2 text-right text-[11px] font-semibold text-subtext">
+                  الصلاحية
+                </th>
+                {roles.map(r => {
+                  const roleUsers = usersByRole.get(r) ?? [];
+                  const names = roleUsers.map(u => u.name || u.email).join("، ");
+                  return (
+                    <th key={r} className="border-b border-border bg-card px-2 py-2 text-right align-top"
+                      style={{ boxShadow: `inset 0 2px 0 ${colorOf(r)}` }}
+                      title={`${roleLabel(r)} (${r})`}>
+                      <div className="text-[12px] font-semibold leading-5 text-text break-words">{roleLabel(r)}</div>
+                      <div className="mt-0.5 flex items-center justify-between gap-1 text-[11px] text-subtext">
+                        <span className="tabular-nums" title="عدد الصلاحيات المفعّلة">{countOf(r)}/{allPerms.length}</span>
+                        <span className="tabular-nums" title={names || "لا يوجد مستخدمون"}>{roleUsers.length} مستخدم</span>
+                      </div>
+                      <div className="mt-1.5 flex gap-1">
+                        <button type="button" onClick={() => setAllFor(r, true)} disabled={busy} title="تفعيل كل صلاحيات الدور"
+                          className="flex-1 rounded border border-accent/40 py-0.5 text-[11px] font-medium text-accent hover:bg-accent/10 disabled:opacity-50">تفعيل</button>
+                        <button type="button" onClick={() => setAllFor(r, false)} disabled={busy} title="تعطيل كل صلاحيات الدور"
+                          className="flex-1 rounded border border-border py-0.5 text-[11px] font-medium text-subtext hover:bg-card2 hover:text-text disabled:opacity-50">تعطيل</button>
+                      </div>
+                    </th>
+                  );
+                })}
+              </tr>
+            </thead>
+            <tbody>
+              {visibleGroups.map(group => {
+                const isOpen = !collapsed[group.title];
+                return (
+                  <GroupRows key={group.title}>
+                    <tr>
+                      <td colSpan={roles.length + 1} className="border-b border-border/60 bg-card2/60 px-3 py-1">
+                        <button type="button" aria-expanded={isOpen}
+                          onClick={() => setCollapsed(prev => ({ ...prev, [group.title]: isOpen }))}
+                          className="flex items-center gap-1.5 text-[11px] font-semibold text-subtext hover:text-text">
+                          <ChevronDown className={cn("size-3.5 transition-transform duration-200", !isOpen && "-rotate-90")} />
+                          {group.title}
+                          <span className="font-normal text-muted">({group.keys.length})</span>
+                        </button>
+                      </td>
+                    </tr>
+                    {isOpen && group.keys.map(perm => {
+                      const info = WH_PERMISSION_LABELS[perm];
+                      if (!info) return null;
+                      return (
+                        <tr key={perm} className="transition-colors hover:bg-accent/[0.04]">
+                          <td className="border-b border-border/40 px-3 py-2.5 align-middle" title={info.description}>
+                            <div className="text-[13px] font-medium leading-5 text-text">{info.label}</div>
+                            <div className="mt-0.5 text-[11px] leading-4 text-subtext">{info.description}</div>
+                          </td>
+                          {roles.map(r => {
+                            const on = has(r, perm);
+                            const locked = isLocked(r, perm) && on;
+                            return (
+                              <td key={r} className="border-b border-border/40 px-2 py-2.5 text-center align-middle">
+                                <button
+                                  type="button"
+                                  role="switch"
+                                  aria-checked={on}
+                                  aria-label={`${info.label} — ${roleLabel(r)}`}
+                                  disabled={busy || locked}
+                                  title={locked ? "لا يمكن سحب هذه الصلاحية من دورك الحالي" : on ? "مفعّلة — اضغط للتعطيل" : "معطّلة — اضغط للتفعيل"}
+                                  onClick={() => toggle(r, perm)}
+                                  className={cn(
+                                    "relative inline-flex h-4 w-7 items-center rounded-full transition-colors duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 disabled:cursor-not-allowed disabled:opacity-50",
+                                    on ? "bg-accent-solid" : "bg-border hover:bg-muted/60",
+                                  )}
+                                >
+                                  <span className={cn(
+                                    "inline-block size-3 transform rounded-full bg-white shadow transition-transform duration-200",
+                                    on ? "translate-x-[0.9rem]" : "translate-x-0.5",
+                                  )} />
+                                </button>
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      );
+                    })}
+                  </GroupRows>
+                );
+              })}
+              {visibleGroups.length === 0 && (
+                <tr>
+                  <td colSpan={roles.length + 1} className="px-3 py-6 text-center text-xs text-subtext">لا توجد صلاحيات تطابق البحث</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+        <p className="mt-2 text-[11px] text-subtext">
+          يتحكم هذا في صلاحيات المخزن فقط. صلاحيات باقي الأقسام (الطلبات والأوامر والحضور) مُهيَّأة من النظام نفسه حتى الآن.
+        </p>
+      </PageBody>
+    </Page>
+  );
+}
+
+// wrapper بسيط عشان الـ fragment يبقى مع key
+function GroupRows({ children }: { children: React.ReactNode }) {
+  return <>{children}</>;
+}
